@@ -1,7 +1,7 @@
 /**
  * ============================================================================
  * LIFEMANAGE - PERSONAL & FAMILY MANAGEMENT PLATFORM
- * Backend Google Apps Script (Family Hub + Kalender Mandiri + Auto-Rollover)
+ * Backend Google Apps Script (Full CRUD Edit + Family Hub + Kalender + Rollover)
  * ============================================================================
  */
 
@@ -13,7 +13,8 @@ const APP_CONFIG = {
     KENDARAAN: 'Kendaraan',
     DOKUMEN: 'Dokumen',
     KELUARGA: 'Keluarga',
-    KALENDER: 'KalenderCatatan'
+    KALENDER: 'KalenderCatatan',
+    LIFE_EVENTS: 'LifeEvents'
   }
 };
 
@@ -81,11 +82,11 @@ function initDatabase() {
     [APP_CONFIG.SHEETS.DOKUMEN]: [
       'ID', 'UserID', 'JenisDokumen', 'NomorDokumen', 'Pemilik', 'BerlakuHingga', 'Status'
     ],
-    [APP_CONFIG.SHEETS.KELUARGA]: [
-      'ID', 'UserID', 'NamaAnggota', 'Peran', 'TanggalLahir', 'NomorWA', 'BudgetBulanan', 'Keterangan'
-    ],
     [APP_CONFIG.SHEETS.KALENDER]: [
       'ID', 'UserID', 'Judul', 'KategoriTanggal', 'Tanggal', 'Catatan', 'BerulangTahunan', 'CreatedAt'
+    ],
+    [APP_CONFIG.SHEETS.LIFE_EVENTS]: [
+      'ID', 'UserID', 'EventType', 'Title', 'StartDate', 'ChecklistJSON', 'CreatedAt'
     ]
   };
 
@@ -450,7 +451,6 @@ function buildDashboardPayload(ss, userId) {
       };
     }),
     keluarga: readSheetByUser(APP_CONFIG.SHEETS.KELUARGA, function (r) {
-      // Kompatibel dengan format 5 kolom lama maupun 8 kolom baru
       if (r.length >= 8) {
         return {
           id: String(r[0]),
@@ -482,6 +482,17 @@ function buildDashboardPayload(ss, userId) {
         berulangTahunan: String(r[6]).toLowerCase() === 'true' || r[6] === true
       };
     }),
+    lifeEvents: readSheetByUser(APP_CONFIG.SHEETS.LIFE_EVENTS, function (r) {
+      let checklist = [];
+      try { checklist = JSON.parse(String(r[5] || '[]')); } catch (e) { checklist = []; }
+      return {
+        id: String(r[0]),
+        eventType: String(r[2]),
+        title: String(r[3]),
+        startDate: formatDateStr(r[4]),
+        checklist: checklist
+      };
+    }),
     spreadsheetUrl: ss.getUrl()
   };
 }
@@ -500,7 +511,9 @@ function deleteRowByUserAndId(ss, sheetName, userId, itemId) {
 }
 
 /**
- * CRUD Kalender Mandiri & Tanggal Biasa / Spesial
+ * ============================================================================
+ * CRUD KALENDER MANDIRI & TANGGAL BIASA / SPESIAL (TAMBAH, EDIT, HAPUS)
+ * ============================================================================
  */
 function addKalenderCatatan(userId, item) {
   try {
@@ -546,6 +559,50 @@ function addKalenderCatatan(userId, item) {
   }
 }
 
+function updateKalenderCatatan(userId, item) {
+  try {
+    const ss = getDbSpreadsheet();
+    const sheet = ss.getSheetByName(APP_CONFIG.SHEETS.KALENDER);
+    const data = sheet.getDataRange().getValues();
+
+    const cleanItem = {
+      id: String(item.id || ''),
+      judul: String(item.judul || ''),
+      kategoriTanggal: String(item.kategoriTanggal || 'Catatan Harian'),
+      tanggal: String(item.tanggal || ''),
+      catatan: String(item.catatan || ''),
+      berulangTahunan: Boolean(item.berulangTahunan)
+    };
+
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === cleanItem.id && String(data[i][1]) === String(userId)) {
+        sheet.getRange(i + 1, 3, 1, 5).setValues([[
+          cleanItem.judul,
+          cleanItem.kategoriTanggal,
+          cleanItem.tanggal,
+          cleanItem.catatan,
+          cleanItem.berulangTahunan
+        ]]);
+        break;
+      }
+    }
+    SpreadsheetApp.flush();
+
+    let calendarSynced = false;
+    if (item.autoCalendar === true && cleanItem.tanggal) {
+      calendarSynced = syncNoteToGoogleCalendar(cleanItem);
+    }
+
+    return {
+      success: true,
+      calendarSynced: calendarSynced,
+      appData: buildDashboardPayload(ss, userId)
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
 function deleteKalenderCatatan(userId, itemId) {
   try {
     const ss = getDbSpreadsheet();
@@ -557,7 +614,9 @@ function deleteKalenderCatatan(userId, itemId) {
 }
 
 /**
- * Tambah Kewajiban Baru + Otomatis Catat ke Google Calendar
+ * ============================================================================
+ * CRUD KEWAJIBAN / SUBSCRIPTION / TAGIHAN (TAMBAH, EDIT, NOMINAL, ROLLOVER)
+ * ============================================================================
  */
 function addKewajiban(userId, item) {
   try {
@@ -595,6 +654,58 @@ function addKewajiban(userId, item) {
 
     let calendarSynced = false;
     if (item.autoCalendar !== false && cleanItem.jatuhTempo) {
+      calendarSynced = syncItemToGoogleCalendar(cleanItem);
+    }
+
+    return {
+      success: true,
+      calendarSynced: calendarSynced,
+      appData: buildDashboardPayload(ss, userId)
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function updateKewajiban(userId, item) {
+  try {
+    const ss = getDbSpreadsheet();
+    const sheet = ss.getSheetByName(APP_CONFIG.SHEETS.KEWAJIBAN);
+    const data = sheet.getDataRange().getValues();
+    const nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+
+    const cleanItem = {
+      id: String(item.id || ''),
+      nama: String(item.nama || ''),
+      kategori: String(item.kategori || 'Subscription'),
+      nominal: Number(item.nominal) || 0,
+      jatuhTempo: String(item.jatuhTempo || ''),
+      status: String(item.status || 'Belum Lunas'),
+      siklus: String(item.siklus || 'Bulanan'),
+      metodeBayar: String(item.metodeBayar || 'Transfer Bank'),
+      anggota: String(item.anggota || 'Pribadi')
+    };
+
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === cleanItem.id && String(data[i][1]) === String(userId)) {
+        sheet.getRange(i + 1, 3, 1, 9).setValues([[
+          cleanItem.nama,
+          cleanItem.kategori,
+          cleanItem.nominal,
+          cleanItem.jatuhTempo,
+          cleanItem.status,
+          cleanItem.siklus,
+          cleanItem.metodeBayar,
+          cleanItem.anggota,
+          nowStr
+        ]]);
+        break;
+      }
+    }
+    SpreadsheetApp.flush();
+
+    let calendarSynced = false;
+    if (item.autoCalendar === true && cleanItem.jatuhTempo) {
       calendarSynced = syncItemToGoogleCalendar(cleanItem);
     }
 
@@ -817,6 +928,11 @@ function deleteKewajiban(userId, itemId) {
   }
 }
 
+/**
+ * ============================================================================
+ * CRUD KENDARAAN (TAMBAH, EDIT, HAPUS)
+ * ============================================================================
+ */
 function addKendaraan(userId, item) {
   try {
     initDatabase();
@@ -839,6 +955,34 @@ function addKendaraan(userId, item) {
   }
 }
 
+function updateKendaraan(userId, item) {
+  try {
+    const ss = getDbSpreadsheet();
+    const sheet = ss.getSheetByName(APP_CONFIG.SHEETS.KENDARAAN);
+    const data = sheet.getDataRange().getValues();
+    const targetId = String(item.id || '');
+
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === targetId && String(data[i][1]) === String(userId)) {
+        sheet.getRange(i + 1, 3, 1, 7).setValues([[
+          String(item.namaKendaraan || ''),
+          String(item.platNomor || ''),
+          String(item.pajakSTNK || ''),
+          String(item.jadwalServis || ''),
+          String(item.asuransi || '-'),
+          Number(item.estimasiBiaya) || 0,
+          String(item.pemilik || 'Pribadi')
+        ]]);
+        break;
+      }
+    }
+    SpreadsheetApp.flush();
+    return { success: true, appData: buildDashboardPayload(ss, userId) };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
 function deleteKendaraan(userId, itemId) {
   try {
     const ss = getDbSpreadsheet();
@@ -848,7 +992,157 @@ function deleteKendaraan(userId, itemId) {
     return { success: false, message: err.message };
   }
 }
+/**
+ * ============================================================================
+ * LIFE EVENT BLUEPRINT (AUTOMASI KEJADIAN BARU LINTAS MODUL)
+ * ============================================================================
+ */
+function applyLifeEventBlueprint(userId, payload) {
+  try {
+    initDatabase();
+    const ss = getDbSpreadsheet();
+    const nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
 
+    // 1. Simpan Misi & Checklist Progres ke Sheet LifeEvents
+    const evSheet = ss.getSheetByName(APP_CONFIG.SHEETS.LIFE_EVENTS);
+    const evId = payload.id || ('EVT-' + new Date().getTime());
+    evSheet.appendRow([
+      evId,
+      String(userId),
+      String(payload.eventType || 'custom'),
+      String(payload.title || 'Kejadian Baru'),
+      String(payload.startDate || ''),
+      JSON.stringify(payload.checklist || []),
+      nowStr
+    ]);
+
+    // 2. Sebar ke Kewajiban + Google Calendar
+    const kwjSheet = ss.getSheetByName(APP_CONFIG.SHEETS.KEWAJIBAN);
+    (payload.kewajiban || []).forEach(function (item, idx) {
+      const cleanItem = {
+        id: item.id || ('KWJ-' + (new Date().getTime() + idx)),
+        nama: String(item.nama || ''),
+        kategori: String(item.kategori || 'Tagihan'),
+        nominal: Number(item.nominal) || 0,
+        jatuhTempo: String(item.jatuhTempo || ''),
+        status: 'Belum Lunas',
+        siklus: String(item.siklus || 'Bulanan'),
+        metodeBayar: String(item.metodeBayar || 'Autodebet / Transfer'),
+        anggota: String(item.anggota || 'Pribadi')
+      };
+      kwjSheet.appendRow([
+        cleanItem.id, String(userId), cleanItem.nama, cleanItem.kategori,
+        cleanItem.nominal, cleanItem.jatuhTempo, cleanItem.status,
+        cleanItem.siklus, cleanItem.metodeBayar, cleanItem.anggota, nowStr
+      ]);
+      if (cleanItem.jatuhTempo) syncItemToGoogleCalendar(cleanItem);
+    });
+
+    // 3. Sebar ke Kendaraan (jika ada)
+    const kndSheet = ss.getSheetByName(APP_CONFIG.SHEETS.KENDARAAN);
+    (payload.kendaraan || []).forEach(function (k, idx) {
+      kndSheet.appendRow([
+        k.id || ('KND-' + (new Date().getTime() + 20 + idx)),
+        String(userId),
+        String(k.namaKendaraan || ''),
+        String(k.platNomor || '-'),
+        String(k.pajakSTNK || ''),
+        String(k.jadwalServis || ''),
+        String(k.asuransi || '-'),
+        Number(k.estimasiBiaya) || 0,
+        String(k.pemilik || 'Pribadi')
+      ]);
+    });
+
+    // 4. Sebar ke Dokumen Penting
+    const dokSheet = ss.getSheetByName(APP_CONFIG.SHEETS.DOKUMEN);
+    (payload.dokumen || []).forEach(function (d, idx) {
+      dokSheet.appendRow([
+        d.id || ('DOK-' + (new Date().getTime() + 40 + idx)),
+        String(userId),
+        String(d.jenisDokumen || ''),
+        String(d.nomorDokumen || 'Dalam Proses'),
+        String(d.pemilik || 'Pribadi'),
+        String(d.berlakuHingga || ''),
+        String(d.status || 'Perlu Diurus')
+      ]);
+    });
+
+    // 5. Sebar ke Family Management (jika ada anggota baru seperti bayi/pasangan)
+    const kelSheet = ss.getSheetByName(APP_CONFIG.SHEETS.KELUARGA);
+    (payload.keluarga || []).forEach(function (m, idx) {
+      kelSheet.appendRow([
+        m.id || ('KEL-' + (new Date().getTime() + 60 + idx)),
+        String(userId),
+        String(m.namaAnggota || ''),
+        String(m.peran || 'Anak'),
+        String(m.tanggalLahir || ''),
+        String(m.nomorWA || ''),
+        Number(m.budgetBulanan) || 0,
+        String(m.keterangan || '-')
+      ]);
+    });
+
+    // 6. Sebar ke Kalender Mandiri
+    const calSheet = ss.getSheetByName(APP_CONFIG.SHEETS.KALENDER);
+    (payload.kalenderCatatan || []).forEach(function (c, idx) {
+      calSheet.appendRow([
+        c.id || ('CAL-' + (new Date().getTime() + 80 + idx)),
+        String(userId),
+        String(c.judul || ''),
+        String(c.kategoriTanggal || 'Catatan Harian'),
+        String(c.tanggal || ''),
+        String(c.catatan || ''),
+        Boolean(c.berulangTahunan),
+        nowStr
+      ]);
+    });
+
+    SpreadsheetApp.flush();
+    return { success: true, appData: buildDashboardPayload(ss, userId) };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function toggleLifeEventTask(userId, eventId, taskIndex) {
+  try {
+    const ss = getDbSpreadsheet();
+    const sheet = ss.getSheetByName(APP_CONFIG.SHEETS.LIFE_EVENTS);
+    const data = sheet.getDataRange().getValues();
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === String(eventId) && String(data[i][1]) === String(userId)) {
+        let tasks = [];
+        try { tasks = JSON.parse(String(data[i][5] || '[]')); } catch (e) { tasks = []; }
+        if (tasks[taskIndex]) {
+          tasks[taskIndex].done = !tasks[taskIndex].done;
+          sheet.getRange(i + 1, 6).setValue(JSON.stringify(tasks));
+        }
+        break;
+      }
+    }
+    SpreadsheetApp.flush();
+    return { success: true, appData: buildDashboardPayload(ss, userId) };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function deleteLifeEvent(userId, eventId) {
+  try {
+    const ss = getDbSpreadsheet();
+    deleteRowByUserAndId(ss, APP_CONFIG.SHEETS.LIFE_EVENTS, userId, eventId);
+    return { success: true, appData: buildDashboardPayload(ss, userId) };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+/**
+ * ============================================================================
+ * CRUD DOKUMEN PENTING (TAMBAH, EDIT, HAPUS)
+ * ============================================================================
+ */
 function addDokumen(userId, item) {
   try {
     const ss = getDbSpreadsheet();
@@ -868,6 +1162,32 @@ function addDokumen(userId, item) {
   }
 }
 
+function updateDokumen(userId, item) {
+  try {
+    const ss = getDbSpreadsheet();
+    const sheet = ss.getSheetByName(APP_CONFIG.SHEETS.DOKUMEN);
+    const data = sheet.getDataRange().getValues();
+    const targetId = String(item.id || '');
+
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === targetId && String(data[i][1]) === String(userId)) {
+        sheet.getRange(i + 1, 3, 1, 5).setValues([[
+          String(item.jenisDokumen || ''),
+          String(item.nomorDokumen || '-'),
+          String(item.pemilik || 'Pribadi'),
+          String(item.berlakuHingga || ''),
+          String(item.status || 'Aktif')
+        ]]);
+        break;
+      }
+    }
+    SpreadsheetApp.flush();
+    return { success: true, appData: buildDashboardPayload(ss, userId) };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
 function deleteDokumen(userId, itemId) {
   try {
     const ss = getDbSpreadsheet();
@@ -879,7 +1199,9 @@ function deleteDokumen(userId, itemId) {
 }
 
 /**
- * Tambah Anggota Keluarga + Otomatisasi Ulang Tahun ke Kalender Mandiri
+ * ============================================================================
+ * CRUD FAMILY MANAGEMENT (TAMBAH, EDIT, HAPUS + AUTO-ULTAH KE KALENDER)
+ * ============================================================================
  */
 function addKeluarga(userId, item) {
   try {
@@ -921,6 +1243,94 @@ function addKeluarga(userId, item) {
       if (item.syncBdayGoogleCal === true) {
         syncNoteToGoogleCalendar({
           judul: bdayTitle,
+          kategoriTanggal: 'Ulang Tahun',
+          tanggal: tanggalLahir,
+          catatan: 'Ulang Tahun Anggota Keluarga (' + peran + ')',
+          berulangTahunan: true
+        });
+      }
+    }
+
+    SpreadsheetApp.flush();
+    return { success: true, appData: buildDashboardPayload(ss, userId) };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function updateKeluarga(userId, item) {
+  try {
+    initDatabase();
+    const ss = getDbSpreadsheet();
+    const sheet = ss.getSheetByName(APP_CONFIG.SHEETS.KELUARGA);
+    const data = sheet.getDataRange().getValues();
+    const targetId = String(item.id || '');
+
+    const namaAnggota = String(item.namaAnggota || '').trim();
+    const peran = String(item.peran || '').trim();
+    const tanggalLahir = String(item.tanggalLahir || '').trim();
+    const nomorWA = String(item.nomorWA || '').trim();
+    const budgetBulanan = Number(item.budgetBulanan) || 0;
+    const keterangan = String(item.keterangan || '-').trim();
+    let oldName = '';
+
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === targetId && String(data[i][1]) === String(userId)) {
+        oldName = String(data[i][2] || '').trim();
+        sheet.getRange(i + 1, 3, 1, 6).setValues([[
+          namaAnggota,
+          peran,
+          tanggalLahir,
+          nomorWA,
+          budgetBulanan,
+          keterangan
+        ]]);
+        break;
+      }
+    }
+
+    // Sinkronkan juga agenda Ulang Tahun di Kalender Mandiri jika tanggal lahir diubah/ditambahkan
+    if (tanggalLahir && tanggalLahir.length >= 10) {
+      const calSheet = ss.getSheetByName(APP_CONFIG.SHEETS.KALENDER);
+      const calData = calSheet.getDataRange().getValues();
+      const newBdayTitle = 'Ultah ' + namaAnggota + ' (' + peran + ')';
+      const searchName = (oldName || namaAnggota).toLowerCase();
+      let foundBdayRow = -1;
+
+      for (let j = 1; j < calData.length; j++) {
+        if (
+          String(calData[j][1]) === String(userId) &&
+          String(calData[j][3]) === 'Ulang Tahun' &&
+          String(calData[j][2]).toLowerCase().indexOf('ultah ' + searchName) === 0
+        ) {
+          foundBdayRow = j + 1;
+          break;
+        }
+      }
+
+      if (foundBdayRow > 0) {
+        calSheet.getRange(foundBdayRow, 3, 1, 3).setValues([[
+          newBdayTitle,
+          'Ulang Tahun',
+          tanggalLahir
+        ]]);
+      } else {
+        const nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+        calSheet.appendRow([
+          item.autoBdayId || ('CAL-' + (new Date().getTime() + 5)),
+          String(userId),
+          newBdayTitle,
+          'Ulang Tahun',
+          tanggalLahir,
+          'Otomatis dari profil Family Management',
+          true,
+          nowStr
+        ]);
+      }
+
+      if (item.syncBdayGoogleCal === true) {
+        syncNoteToGoogleCalendar({
+          judul: newBdayTitle,
           kategoriTanggal: 'Ulang Tahun',
           tanggal: tanggalLahir,
           catatan: 'Ulang Tahun Anggota Keluarga (' + peran + ')',
